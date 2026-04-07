@@ -1,0 +1,56 @@
+services:
+  # ===================
+  # Backend API Service
+  # ===================
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sentiment-backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend/data:/app/data
+      - ./backend/logs:/app/logs
+      - model-storage:/app/models/saved
+    environment:
+      - PYTHONUNBUFFERED=1
+      - ENV=production
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # ===================
+  # Frontend Admin UI
+  # ===================
+  frontend-admin:
+    build:
+      context: ./frontend-admin
+      dockerfile: Dockerfile
+    container_name: sentiment-frontend
+    ports:
+      - "8081:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  # ===================
+  # TensorBoard
+  # ===================
+  tensorboard:
+    build:
+      context: ./tensorboard
+      dockerfile: Dockerfile
+    container_name: sentiment-tensorboard
+    ports:
+      - "6006:6006"
+    volumes:
+      - ./backend/logs:/logs:ro
+    restart: unless-stopped
+
+volumes:
+  model-storage:
+    driver: local
