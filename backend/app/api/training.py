@@ -1,7 +1,7 @@
 """训练 API 路由"""
 
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
 
@@ -16,8 +16,12 @@ from app.schemas.training import (
 router = APIRouter()
 
 
-async def get_training_service(db: AsyncSession = Depends(get_db)) -> TrainingService:
-    return TrainingService(db)
+async def get_training_service(
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+) -> TrainingService:
+    """获取训练服务实例 - 注入 Request 以访问进程池"""
+    return TrainingService(db, request)
 
 
 @router.get("", response_model=List[TrainingJobResponse])
@@ -41,10 +45,12 @@ async def create_training_job(
     """创建并启动训练任务"""
     try:
         job = await service.create_job(request)
+        # **创建前先检查队列是否已满**
+        await service.check_queue_availability()
         # 在后台启动训练
         background_tasks.add_task(service.start_training, job.id)
         return job
-    except ValueError as e:
+    except (ValueError, RuntimeError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 

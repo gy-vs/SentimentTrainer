@@ -1,34 +1,41 @@
 """训练服务"""
 
-import asyncio
-import threading
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Optional, Any, List
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
-from transformers import AutoTokenizer
+from fastapi import Request
 
 from app.core.config import settings
 from app.models.dataset import Dataset
 from app.models.training import TrainingJob, TrainedModel
 from app.schemas.training import TrainingJobCreate, HyperParameters
-from app.ml import create_model, MODEL_REGISTRY, ModelConfig
-from app.ml.trainer import Trainer, TrainingConfig, TrainingState
-from app.ml.data_loader import DataManager
-from app.ml.vocab import Vocabulary
+from app.ml import MODEL_REGISTRY
 
 
-# 全局训练任务管理
-_active_trainers: Dict[int, Trainer] = {}
+# 全局跟踪的任务 future (用于取消和状态管理)
+_active_jobs: Dict[int, Any] = {}
 
 
 class TrainingService:
     """训练服务类"""
     
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, request: Optional[Request] = None):
         self.db = db
+        self._request = request
+        self._process_pool = None
+        if request:
+            self._process_pool = request.app.state.process_pool
+    
+    async def check_queue_availability(self):
+        """预先检查队列是否可用（未满），在提交任务前调用"""
+        from app.services.training_service import _active_jobs
+        running_count = sum(1 for f in _active_jobs.values() if not f.done())
+        if running_count >= 2:
+            raise RuntimeError("训练队列已满，请稍后再试")
     
     async def get_all_jobs(
         self,
@@ -46,15 +53,22 @@ class TrainingService:
         result = await self.db.execute(query)
         return list(result.scalars().all())
     
-    async def get_job_by_id(self, job_id: int) -> Optional[TrainingJob]:
-        """获取训练任务"""
+    async def get_job_by_id(self, job_id: int, auto_sync: bool = True) -> Optional[TrainingJob]:
+        """获取训练任务
+        
+        Args:
+            job_id: 任务ID
+            auto_sync: 是否自动从进度文件同步最新状态
+        """
+        if auto_sync:
+            await self.update_job_progress_from_file(job_id)
+        
         query = select(TrainingJob).where(TrainingJob.id == job_id)
         result = await self.db.execute(query)
         return result.scalar_one_or_none()
     
     async def create_job(self, request: TrainingJobCreate) -> TrainingJob:
         """创建训练任务"""
-        # 验证数据集存在
         dataset_query = select(Dataset).where(Dataset.id == request.dataset_id)
         dataset_result = await self.db.execute(dataset_query)
         dataset = dataset_result.scalar_one_or_none()
@@ -62,7 +76,6 @@ class TrainingService:
         if not dataset:
             raise ValueError(f"数据集不存在: {request.dataset_id}")
         
-        # 创建任务记录
         job = TrainingJob(
             dataset_id=request.dataset_id,
             model_type=request.model_type,
@@ -80,7 +93,7 @@ class TrainingService:
         return job
     
     async def start_training(self, job_id: int):
-        """启动训练 (在后台线程中运行)"""
+        """启动训练 (使用进程池执行)"""
         job = await self.get_job_by_id(job_id)
         if not job:
             raise ValueError(f"任务不存在: {job_id}")
@@ -88,208 +101,103 @@ class TrainingService:
         if job.status != "pending":
             raise ValueError(f"任务状态无效: {job.status}")
         
+        # 检查进程池
+        process_pool = self._get_process_pool()
+        if not process_pool:
+            raise RuntimeError("进程池未初始化")
+        
+        # 检查正在运行的任务数量 (限制为 2 个并发)
+        running_count = sum(1 for f in _active_jobs.values() if not f.done())
+        if running_count >= 2:
+            raise RuntimeError("训练队列已满，请稍后再试")
+        
         # 更新状态
         job.status = "running"
         job.started_at = datetime.utcnow()
         await self.db.commit()
         
-        # 在后台线程中运行训练
-        thread = threading.Thread(
-            target=self._run_training_sync,
-            args=(job_id,),
-            daemon=True
-        )
-        thread.start()
+        # 向进程池提交任务
+        from app.ml.training_worker import run_training_process
+        future = process_pool.submit(run_training_process, job_id)
+        _active_jobs[job_id] = future
         
-        logger.info(f"训练任务已启动: {job_id}")
+        logger.info(f"训练任务已提交到进程池: {job_id}")
     
-    def _run_training_sync(self, job_id: int):
-        """同步训练函数 (在线程中运行)"""
-        import asyncio
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
+    async def update_job_progress_from_file(self, job_id: int):
+        """从进度文件更新任务进度到数据库"""
+        progress_file = Path(settings.DATA_DIR) / f"training_{job_id}_progress.json"
+        
+        if not progress_file.exists():
+            return False
         
         try:
-            loop.run_until_complete(self._run_training(job_id))
-        except Exception as e:
-            logger.error(f"训练失败: {e}")
-        finally:
-            loop.close()
-    
-    async def _run_training(self, job_id: int):
-        """执行训练"""
-        from app.models.database import async_session
-        
-        async with async_session() as db:
-            try:
-                # 获取任务
-                job = await db.get(TrainingJob, job_id)
-                dataset = await db.get(Dataset, job.dataset_id)
-                
-                if not job or not dataset:
-                    return
-                
-                params = HyperParameters(**job.hyperparameters)
-                
-                # 加载数据
-                data_manager = DataManager(
-                    file_path=dataset.file_path,
-                    text_column=dataset.text_column,
-                    label_column=dataset.label_column,
-                    file_format=dataset.file_format,
-                )
-                
-                is_bert = job.model_type == "bert"
-                
-                # 准备 tokenizer 或 vocab
-                tokenizer = None
-                vocab = None
-                
-                if is_bert:
-                    tokenizer = AutoTokenizer.from_pretrained(settings.BERT_MODEL_NAME)
-                
-                # 创建数据加载器
-                train_loader, val_loader, test_loader, vocab = data_manager.create_dataloaders(
-                    train_ratio=params.train_ratio,
-                    val_ratio=params.val_ratio,
-                    batch_size=params.batch_size,
-                    max_length=params.max_length,
-                    vocab=vocab,
-                    tokenizer=tokenizer,
-                    is_bert=is_bert,
-                )
-                
-                # 创建模型配置
-                model_config = ModelConfig(
-                    num_classes=data_manager.num_classes,
-                    labels=data_manager.labels,
-                    max_length=params.max_length,
-                    vocab_size=vocab.size if vocab else 30000,
-                    embedding_dim=params.embedding_dim,
-                    num_filters=params.num_filters,
-                    filter_sizes=params.filter_sizes,
-                    dropout=params.dropout,
-                    bert_model_name=settings.BERT_MODEL_NAME,
-                )
-                
-                # 创建模型
-                model = create_model(job.model_type, model_config)
-                
-                # 训练配置
-                train_config = TrainingConfig(
-                    epochs=params.epochs,
-                    batch_size=params.batch_size,
-                    learning_rate=params.learning_rate,
-                    optimizer=params.optimizer,
-                    save_dir=f"{settings.MODELS_DIR}/job_{job_id}",
-                    log_dir=settings.LOGS_DIR,
-                )
-                
-                # 创建训练器
-                trainer = Trainer(model, train_config)
-                _active_trainers[job_id] = trainer
-                
-                # 设置日志
-                log_dir = trainer.setup_logging(job_id)
-                job.log_dir = log_dir
-                await db.commit()
-                
-                # 创建同步进度回调函数
-                def progress_callback(state: TrainingState):
-                    """同步回调：使用新的事件循环更新进度"""
-                    self._sync_update_progress(job_id, state)
-                
-                # 训练 (使用进度回调实时更新)
-                state = trainer.train(train_loader, val_loader, progress_callback)
-                
-                # 保存模型
-                model_path = Path(train_config.save_dir) / "final.pt"
-                model.save(str(model_path))
-                
-                # 保存词汇表
-                vocab_path = None
-                if vocab:
-                    vocab_path = Path(train_config.save_dir) / "vocab.json"
-                    vocab.save(str(vocab_path))
-                
-                # 创建已训练模型记录
-                trained_model = TrainedModel(
-                    training_job_id=job_id,
-                    dataset_id=dataset.id,
-                    name=job.model_name,
-                    model_type=job.model_type,
-                    model_path=str(model_path),
-                    vocab_path=str(vocab_path) if vocab_path else None,
-                    file_size=model_path.stat().st_size,
-                    labels=data_manager.labels,
-                    num_classes=data_manager.num_classes,
-                    test_accuracy=state.best_val_accuracy,
-                )
-                db.add(trained_model)
-                
-                # 更新任务状态
-                job.status = "completed"
-                job.completed_at = datetime.utcnow()
-                job.training_history = state.history
-                job.val_accuracy = state.best_val_accuracy
-                
-                await db.commit()
-                logger.info(f"训练完成: {job_id}")
-                
-            except Exception as e:
-                logger.error(f"训练错误: {e}")
-                job = await db.get(TrainingJob, job_id)
-                if job:
-                    job.status = "failed"
-                    job.error_message = str(e)
-                    job.completed_at = datetime.utcnow()
-                    await db.commit()
-            finally:
-                if job_id in _active_trainers:
-                    del _active_trainers[job_id]
-    
-    def _sync_update_progress(self, job_id: int, state: TrainingState):
-        """同步更新训练进度到数据库 (用于回调)"""
-        from sqlalchemy import create_engine
-        from sqlalchemy.orm import Session
-        
-        try:
-            # 使用同步引擎进行更新
-            sync_url = settings.DATABASE_URL.replace("+aiosqlite", "")
-            engine = create_engine(sync_url)
+            with open(progress_file, 'r', encoding='utf-8') as f:
+                progress = json.load(f)
             
-            with Session(engine) as session:
-                job = session.get(TrainingJob, job_id)
-                if job:
-                    job.current_epoch = state.current_epoch
-                    job.current_step = state.current_step
-                    job.total_steps = state.total_steps
-                    job.train_loss = state.train_loss
-                    job.train_accuracy = state.train_accuracy
-                    job.val_loss = state.val_loss
-                    job.val_accuracy = state.val_accuracy
-                    job.training_history = state.history
-                    session.commit()
-                    logger.debug(f"训练进度已更新: Job {job_id}, Epoch {state.current_epoch}/{state.total_epochs}")
+            job = await self.get_job_by_id(job_id, auto_sync=False)
+            if not job:
+                return False
             
-            engine.dispose()
+            # 从进度文件更新字段
+            if progress.get("epoch"):
+                job.current_epoch = progress["epoch"]
+            if progress.get("total_epochs"):
+                job.total_epochs = progress["total_epochs"]
+            if progress.get("train_loss") is not None:
+                job.train_loss = progress["train_loss"]
+            if progress.get("val_accuracy") is not None:
+                job.val_accuracy = progress["val_accuracy"]
+            if progress.get("history"):
+                job.training_history = progress["history"]
+            
+            # 状态同步 (仅当状态不是最终状态时才更新)
+            status_map = {
+                "preparing": "running",
+                "loading_data": "running",
+                "training": "running",
+                "completed": "completed",
+                "failed": "failed",
+            }
+            progress_status = progress.get("status", "")
+            if progress_status in status_map:
+                if job.status in ["pending", "running"]:
+                    if progress_status == "completed":
+                        job.status = "completed"
+                        job.completed_at = datetime.utcnow()
+                    elif progress_status == "failed":
+                        job.status = "failed"
+                        job.completed_at = datetime.utcnow()
+            
+            await self.db.commit()
+            return True
+            
         except Exception as e:
-            logger.warning(f"更新训练进度失败: {e}")
+            logger.warning(f"更新进度失败: {e}")
+            return False
     
     async def stop_training(self, job_id: int) -> bool:
-        """停止训练"""
-        if job_id in _active_trainers:
-            _active_trainers[job_id].stop()
-            
-            job = await self.get_job_by_id(job_id)
-            if job:
-                job.status = "cancelled"
-                job.completed_at = datetime.utcnow()
-                await self.db.commit()
-            
-            logger.info(f"训练已停止: {job_id}")
-            return True
-        return False
+        """停止训练 - 创建信号文件让训练进程自动退出"""
+        job = await self.get_job_by_id(job_id)
+        if not job or job.status != "running":
+            return False
+        
+        # 创建停止信号文件（比 ProcessPoolExecutor.cancel() 更可靠）
+        stop_file = Path(settings.DATA_DIR) / f"training_{job_id}_stop.signal"
+        stop_file.touch()
+        logger.info(f"已创建停止信号: {stop_file}")
+        
+        if job_id in _active_jobs:
+            future = _active_jobs[job_id]
+            if not future.done():
+                future.cancel()
+            del _active_jobs[job_id]
+        
+        job.status = "cancelled"
+        job.completed_at = datetime.utcnow()
+        await self.db.commit()
+        
+        logger.info(f"训练已停止: {job_id}")
+        return True
     
     async def get_all_models(self) -> List[TrainedModel]:
         """获取所有已训练模型"""
@@ -309,7 +217,6 @@ class TrainingService:
         result = await self.db.execute(query)
         model = result.scalar_one_or_none()
         
-        # 如果没有默认模型，返回最新的
         if not model:
             query = select(TrainedModel).order_by(TrainedModel.created_at.desc()).limit(1)
             result = await self.db.execute(query)
@@ -319,13 +226,11 @@ class TrainingService:
     
     async def set_default_model(self, model_id: int) -> bool:
         """设置默认模型"""
-        # 清除其他默认
         query = select(TrainedModel).where(TrainedModel.is_default == True)
         result = await self.db.execute(query)
         for m in result.scalars():
             m.is_default = False
         
-        # 设置新默认
         model = await self.get_model_by_id(model_id)
         if model:
             model.is_default = True
@@ -342,37 +247,31 @@ class TrainingService:
             return False
         
         try:
-            # 删除模型文件
             model_path = Path(model.model_path)
             if model_path.exists():
                 model_path.unlink()
                 logger.info(f"已删除模型文件: {model_path}")
             
-            # 删除词汇表文件
             if model.vocab_path:
                 vocab_path = Path(model.vocab_path)
                 if vocab_path.exists():
                     vocab_path.unlink()
                     logger.info(f"已删除词汇表文件: {vocab_path}")
             
-            # 删除配置文件
             if model.config_path:
                 config_path = Path(model.config_path)
                 if config_path.exists():
                     config_path.unlink()
             
-            # 删除模型目录（如果为空）
             model_dir = model_path.parent
             if model_dir.exists() and not any(model_dir.iterdir()):
                 model_dir.rmdir()
                 logger.info(f"已删除空目录: {model_dir}")
             
-            # 清除模型缓存
             from app.services.prediction_service import _model_cache
             if model_id in _model_cache:
                 del _model_cache[model_id]
             
-            # 删除数据库记录
             await self.db.delete(model)
             await self.db.commit()
             
@@ -384,59 +283,43 @@ class TrainingService:
             return False
     
     async def cleanup_invalid_records(self):
-        """清理无效的模型和训练任务记录（文件不存在的、数据集不存在的）"""
+        """清理无效的模型和训练任务记录"""
         cleaned_models = 0
         cleaned_jobs = 0
         
-        # 清理无效的模型记录
         query = select(TrainedModel)
         result = await self.db.execute(query)
         models = result.scalars().all()
         
         for model in models:
             if not Path(model.model_path).exists():
-                logger.warning(f"清理无效模型: {model.name} (文件不存在: {model.model_path})")
+                logger.warning(f"清理无效模型: {model.name} (文件不存在)")
                 await self.db.delete(model)
                 cleaned_models += 1
         
-        # 清理无效的训练任务记录
         query = select(TrainingJob)
         result = await self.db.execute(query)
         jobs = result.scalars().all()
         
         for job in jobs:
             should_delete = False
-            reason = ""
-            
-            # 检查数据集是否存在
             dataset = await self.db.get(Dataset, job.dataset_id)
             if not dataset:
                 should_delete = True
-                reason = "数据集不存在"
             elif not Path(dataset.file_path).exists():
                 should_delete = True
-                reason = f"数据集文件不存在: {dataset.file_path}"
-            elif job.status in ["completed", "failed", "cancelled"]:
-                # 已完成的任务：检查是否有对应的有效模型
+            elif job.status == "completed":
                 model_query = select(TrainedModel).where(TrainedModel.training_job_id == job.id)
                 model_result = await self.db.execute(model_query)
-                model = model_result.scalar_one_or_none()
-                
-                if job.status == "completed" and not model:
+                if not model_result.scalar_one_or_none():
                     should_delete = True
-                    reason = "已完成但模型不存在"
-                elif job.status == "failed":
-                    should_delete = True
-                    reason = "失败任务"
+            elif job.status == "failed":
+                should_delete = True
             
             if should_delete:
-                logger.warning(f"清理无效训练任务: {job.model_name} (ID: {job.id}, 原因: {reason})")
+                logger.warning(f"清理无效训练任务: {job.id}")
                 await self.db.delete(job)
                 cleaned_jobs += 1
         
         await self.db.commit()
-        
-        if cleaned_models > 0 or cleaned_jobs > 0:
-            logger.info(f"清理完成: 删除 {cleaned_models} 个无效模型, {cleaned_jobs} 个无效训练任务")
-        
         return cleaned_models, cleaned_jobs

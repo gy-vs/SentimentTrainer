@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 import sys
+from concurrent.futures import ProcessPoolExecutor
 
 from app.core.config import settings
 
@@ -36,6 +37,11 @@ async def lifespan(app: FastAPI):
     logger.info(f"📁 Data Directory: {settings.DATA_DIR}")
     logger.info(f"📁 Models Directory: {settings.MODELS_DIR}")
     logger.info(f"📁 Logs Directory: {settings.LOGS_DIR}")
+    
+    # 初始化进程池 (大小限制为 2)
+    process_pool = ProcessPoolExecutor(max_workers=2)
+    app.state.process_pool = process_pool
+    logger.info(f"⚙️ ProcessPoolExecutor 已初始化 (max_workers: 2)")
     
     # 初始化数据库
     from app.models import init_db
@@ -71,6 +77,8 @@ async def lifespan(app: FastAPI):
     
     # 关闭时
     logger.info("👋 Shutting down...")
+    process_pool.shutdown(wait=True)
+    logger.info("⚙️ ProcessPoolExecutor 已关闭")
 
 
 # 创建 FastAPI 应用
