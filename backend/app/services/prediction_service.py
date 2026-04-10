@@ -67,11 +67,8 @@ class PredictionService:
         # 创建模型并加载权重
         model = create_model(model_record.model_type, config)
         
-        if model_record.model_type == "bert":
-            # BERT 模型只加载分类器权重
-            model.classifier.load_state_dict(checkpoint["classifier_state_dict"])
-        else:
-            model.load_state_dict(checkpoint["state_dict"])
+        # 加载模型权重 (所有模型类型都使用完整的 state_dict)
+        model.load_state_dict(checkpoint["state_dict"])
         
         model.to(self.device)
         model.eval()

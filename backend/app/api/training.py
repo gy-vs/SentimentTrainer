@@ -1,7 +1,7 @@
 """训练 API 路由"""
 
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
 
@@ -14,6 +14,11 @@ from app.schemas.training import (
 )
 
 router = APIRouter()
+
+
+def get_training_executor(request: Request):
+    """获取训练进程池执行器"""
+    return request.app.state.training_executor
 
 
 async def get_training_service(db: AsyncSession = Depends(get_db)) -> TrainingService:
@@ -35,14 +40,20 @@ async def list_training_jobs(
 @router.post("", response_model=TrainingJobResponse)
 async def create_training_job(
     request: TrainingJobCreate,
-    background_tasks: BackgroundTasks,
-    service: TrainingService = Depends(get_training_service)
+    service: TrainingService = Depends(get_training_service),
+    executor=Depends(get_training_executor),
 ):
     """创建并启动训练任务"""
     try:
         job = await service.create_job(request)
-        # 在后台启动训练
-        background_tasks.add_task(service.start_training, job.id)
+        # 启动训练并检查结果
+        result = await service.start_training(job.id, executor)
+        if not result.get("success", True):
+            # 队列已满，返回 503 服务不可用
+            raise HTTPException(
+                status_code=503,
+                detail=result.get("message", "训练队列已满，请稍后再试")
+            )
         return job
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -69,6 +80,10 @@ async def get_training_progress(
     job = await service.get_job_by_id(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="任务不存在")
+    
+    # 如果任务正在运行，从进度文件同步最新状态
+    if job.status == "running":
+        await service.sync_progress_from_file(job_id)
     
     total_steps = job.total_steps or 1
     progress_percent = (job.current_step / total_steps) * 100 if total_steps > 0 else 0
