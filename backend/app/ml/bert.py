@@ -92,22 +92,21 @@ class BertClassifier(BaseTextClassifier):
         return AutoTokenizer.from_pretrained(model_name)
     
     def save(self, path: str):
-        """保存模型 (不保存预训练 BERT 权重)"""
+        """保存完整模型 (包括 BERT 主体和分类器)"""
         torch.save({
             "model_type": self.model_type,
             "config": self.config.to_dict(),
-            "classifier_state_dict": self.classifier.state_dict(),
-            "dropout_state_dict": self.dropout.state_dict(),
+            "state_dict": self.state_dict(),
         }, path)
     
     @classmethod
     def load(cls, path: str, device: str = "cpu") -> "BertClassifier":
-        """加载模型"""
+        """加载完整模型"""
         checkpoint = torch.load(path, map_location=device)
         config = ModelConfig.from_dict(checkpoint["config"])
         
         model = cls(config)
-        model.classifier.load_state_dict(checkpoint["classifier_state_dict"])
-        model.dropout.load_state_dict(checkpoint["dropout_state_dict"])
+        model.load_state_dict(checkpoint["state_dict"])
+        model.to(device)
         
         return model
