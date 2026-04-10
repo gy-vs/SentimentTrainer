@@ -3,6 +3,7 @@ FastAPI 应用入口
 """
 
 from contextlib import asynccontextmanager
+from concurrent.futures import ProcessPoolExecutor
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
@@ -37,6 +38,11 @@ async def lifespan(app: FastAPI):
     logger.info(f"📁 Models Directory: {settings.MODELS_DIR}")
     logger.info(f"📁 Logs Directory: {settings.LOGS_DIR}")
     
+    # 初始化进程池 (最大 2 个并发训练进程)
+    process_pool = ProcessPoolExecutor(max_workers=2)
+    app.state.process_pool = process_pool
+    logger.info(f"⚙️ ProcessPool 初始化完成，最大工作进程数: 2")
+    
     # 初始化数据库
     from app.models import init_db
     await init_db()
@@ -56,7 +62,7 @@ async def lifespan(app: FastAPI):
         logger.info("📊 示例数据集已初始化")
         
         # 清理无效的模型和训练任务记录
-        training_service = TrainingService(db)
+        training_service = TrainingService(db, process_pool)
         cleaned_models, cleaned_jobs = await training_service.cleanup_invalid_records()
         if cleaned_models > 0 or cleaned_jobs > 0:
             logger.info(f"🧹 已清理无效记录: {cleaned_models} 个模型, {cleaned_jobs} 个任务")
@@ -70,6 +76,8 @@ async def lifespan(app: FastAPI):
     yield
     
     # 关闭时
+    logger.info("👋 关闭 ProcessPool...")
+    process_pool.shutdown(wait=True)
     logger.info("👋 Shutting down...")
 
 

@@ -92,22 +92,44 @@ class BertClassifier(BaseTextClassifier):
         return AutoTokenizer.from_pretrained(model_name)
     
     def save(self, path: str):
-        """保存模型 (不保存预训练 BERT 权重)"""
+        """保存模型完整权重 + BERT 配置，支持断网加载"""
         torch.save({
             "model_type": self.model_type,
             "config": self.config.to_dict(),
-            "classifier_state_dict": self.classifier.state_dict(),
-            "dropout_state_dict": self.dropout.state_dict(),
+            "bert_config": self.bert.config.to_dict(),
+            "state_dict": self.state_dict(),
         }, path)
     
     @classmethod
     def load(cls, path: str, device: str = "cpu") -> "BertClassifier":
-        """加载模型"""
-        checkpoint = torch.load(path, map_location=device)
+        """离线加载模型 - 断网环境友好
+        
+        使用 from_config 创建空模型结构 + load_state_dict 加载本地权重，
+        避免 from_pretrained 触发联网下载预训练模型
+        """
+        from transformers import AutoConfig, AutoModel
+        
+        checkpoint = torch.load(path, map_location=device, weights_only=False)
         config = ModelConfig.from_dict(checkpoint["config"])
         
-        model = cls(config)
-        model.classifier.load_state_dict(checkpoint["classifier_state_dict"])
-        model.dropout.load_state_dict(checkpoint["dropout_state_dict"])
+        if "bert_config" in checkpoint:
+            bert_config = AutoConfig.from_dict(checkpoint["bert_config"])
+            bert = AutoModel.from_config(bert_config)  # 仅结构，不联网
+            
+            model = cls.__new__(cls)  # 绕过 __init__，避免 from_pretrained 联网
+            super(BertClassifier, model).__init__(config)
+            
+            model.bert_model_name = config.bert_model_name
+            model.bert = bert  # 用空结构替换
+            model.hidden_size = bert.config.hidden_size
+            model.dropout = nn.Dropout(config.dropout)
+            model.classifier = nn.Linear(model.hidden_size, config.num_classes)
+        else:
+            # 兼容旧 checkpoint（不支持断网）
+            model = cls(config)
+        
+        # 加载本地训练好的所有权重（包括 BERT 和分类器）
+        model.load_state_dict(checkpoint["state_dict"])
+        model.to(device)
         
         return model

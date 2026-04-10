@@ -1,7 +1,7 @@
 """训练 API 路由"""
 
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
 
@@ -16,8 +16,13 @@ from app.schemas.training import (
 router = APIRouter()
 
 
-async def get_training_service(db: AsyncSession = Depends(get_db)) -> TrainingService:
-    return TrainingService(db)
+async def get_training_service(
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+) -> TrainingService:
+    """依赖注入：获取带进程池的训练服务"""
+    process_pool = request.app.state.process_pool
+    return TrainingService(db, process_pool)
 
 
 @router.get("", response_model=List[TrainingJobResponse])
@@ -35,14 +40,20 @@ async def list_training_jobs(
 @router.post("", response_model=TrainingJobResponse)
 async def create_training_job(
     request: TrainingJobCreate,
-    background_tasks: BackgroundTasks,
     service: TrainingService = Depends(get_training_service)
 ):
-    """创建并启动训练任务"""
+    """创建并启动训练任务
+    
+    直接提交训练任务到进程池（提交操作本身非阻塞），ValueError包括：
+    - 训练队列已满（最大同时2个并发）
+    - 数据集不存在
+    - 任务状态无效
+    """
     try:
         job = await service.create_job(request)
-        # 在后台启动训练
-        background_tasks.add_task(service.start_training, job.id)
+        # 提交训练任务到进程池（仅提交，不阻塞）
+        # 队列已满会抛出 ValueError，被捕获并返回 400 错误
+        await service.start_training(job.id)
         return job
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -65,7 +76,13 @@ async def get_training_progress(
     job_id: int,
     service: TrainingService = Depends(get_training_service)
 ):
-    """获取训练进度"""
+    """获取训练进度
+    
+    从 JSON 进度文件同步最新状态到数据库后返回
+    """
+    # 从文件同步进度到数据库（进程池中的训练进程通过文件通信）
+    await service.sync_job_progress(job_id)
+    
     job = await service.get_job_by_id(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="任务不存在")
